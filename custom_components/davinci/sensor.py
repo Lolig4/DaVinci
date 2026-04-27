@@ -19,9 +19,7 @@ from .const import ATTRIBUTION, BLOCK_GROUP, HOST, PASS, USER
 
 _LOGGER = logging.getLogger(__name__)
 
-async def async_setup_entry(
-    hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback
-) -> None:
+async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry, async_add_entities: AddEntitiesCallback) -> None:
     """Set up DaVinci sensor."""
     async_add_entities([TimetableData(hass, entry)])
 
@@ -41,99 +39,108 @@ async def async_get_davinci_data(hostname: str, username: str, password: str) ->
         return await response.json()
 
 
-def get_current_timetable(data, block_group):
+def get_current_timetable(data, block_group, week_offset, hide_changes):
     """Return the timetable for the current week."""
+
     today = dt_util.now().date()
     current_year, current_week, current_weekday = today.isocalendar()
     current_time = dt_util.now().strftime("%H%M")
 
-    def get_block(start_time):
-        blocks = {
-            "0800": 1,
-            "0955": 2,
-            "1155": 3,
-            "1340": 4
-        }
-        return blocks.get(start_time)
-
     def time_in_block(start, end, now):
         return start <= now < end
 
-    def get_next_block(blocks_today, now):
-        for block in blocks_today:
-            if now < block["start"]:
-                return block
-        return None
+    for timeframes in data["result"]["timeframes"]:
+        if timeframes["code"] == "Standard":
+            timeslots = timeframes["timeslots"]
+            break
+    blocks = []
+    i = 0
+    prev_end = None
+    for slot in timeslots:
+        if slot["startTime"] == prev_end:
+            blocks[i-1]["endTime"] = slot["endTime"]
+        else:
+            blocks.append({
+                "startTime": slot["startTime"],
+                "endTime": slot["endTime"]
+            })
+            i += 1
+        prev_end = slot["endTime"]
 
-    timetable = []
-    blocks_today = []
+    timetable = {}
+    important_changes = []
+    is_tomorrow = True
 
-    # Collect all blocks for the current week
     for lesson in data["result"]["displaySchedule"]["lessonTimes"]:
+        cancelled = False
+        teacher_code = None
+        changed = False
+        if "changes" in lesson and not hide_changes:
+            if (lesson["dates"][0], lesson["startTime"]) in important_changes:
+                continue
+            if "cancelled" in lesson["changes"]:
+                cancelled = True
+            else:
+                changed = True
+                important_changes.append((lesson["dates"][0], lesson["startTime"]))
+                if len(lesson["teacherCodes"]) > 1:
+                    teacher_code = lesson["changes"]["newTeacherCodes"][0]
+
         for date in lesson["dates"]:
             formatted_date = f"{date[:4]}-{date[4:6]}-{date[6:8]}"
             dt = dt_util.parse_datetime(f"{formatted_date}T00:00:00").date()
             year, week, weekday = dt.isocalendar()
-            block = get_block(lesson["startTime"])
+            for i, block in enumerate(blocks):
+                if lesson["startTime"] == block["startTime"] and lesson["endTime"] == block["endTime"]:
+                    idx = i
+                    break
+            else:
+                _LOGGER.debug("Block not found for lesson: %s", lesson["subjectCode"])
+                continue  # Skip if block not found
+            is_current = False
+            if year == current_year and week == current_week and weekday == current_weekday:
+                is_current = time_in_block(blocks[i-1]["endTime"], lesson["endTime"], current_time)
+                is_tomorrow = not is_current
+
             subject = lesson["subjectCode"]
             # Filter by block_group
-            if block_group == 1 and subject.endswith("/2"):
+            if (block_group == 1 and subject.endswith("/2")) or (block_group == 2 and subject.endswith("/1")):
                 continue
-            if block_group == 2 and subject.endswith("/1"):
-                continue
-            if year == current_year and week == current_week and weekday in range(1, 6) and block in range(1, 5):
+            if year == current_year and week == current_week + week_offset:
                 block_info = {
                     "subject": subject,
                     "date": date,
-                    "weekday": weekday,
-                    "block": block,
-                    "room": lesson["roomCodes"][0] if lesson.get("roomCodes") else None,
-                    "teacher": lesson["teacherCodes"][0] if lesson.get("teacherCodes") else None,
-                    "start": lesson["startTime"],
-                    "end": lesson["endTime"],
-                    "current": False
+                    "room": lesson["roomCodes"][0],
+                    "teacher": teacher_code if teacher_code else lesson["teacherCodes"][0],
+                    "startTime": lesson["startTime"],
+                    "endTime": lesson["endTime"],
+                    "is_current": is_current,
+                    "cancelled": cancelled,
+                    "changed": changed
                 }
-                timetable.append(block_info)
-                if weekday == current_weekday:
-                    blocks_today.append(block_info)
+                if weekday not in timetable:
+                    timetable[weekday] = {}
+                timetable[weekday][idx] = block_info
+    if is_tomorrow and current_weekday < 5 and week_offset == 0 and timetable.get(current_weekday + 1):
+        timetable[current_weekday + 1][1]["is_current"] = True # Set First Block of next Day
 
-    # Sort today's blocks by start time
-    blocks_today.sort(key=lambda x: x["start"])
+    # Convert block_dicts to block_lists
+    list_len = max((max(day.keys()) for day in timetable.values()), default=0)
+    for key, day in timetable.items():
+        block_list = [{}] * (list_len)
+        for i, block in day.items():
+            block_list[i-1] = block
+        timetable[key] = block_list
 
-    # Mark the current or next block for today
-    current_found = False
-    for block_info in blocks_today:
-        is_current = time_in_block(block_info["start"], block_info["end"], current_time)
-        if is_current and not current_found:
-            current_found = True
-            block_info["current"] = True
-        else:
-            block_info["current"] = False
-
-    # If no current block, mark the next block for today
-    if not current_found and blocks_today:
-        next_block = get_next_block(blocks_today, current_time)
-        if next_block:
-            next_block["current"] = True
-
-    # If no block left today, mark the first block of the next day
-    if not current_found and (not get_next_block(blocks_today, current_time)):
-        for offset in range(1, 6):
-            next_day = today + dt_util.dt.timedelta(days=offset)
-            _next_year, _next_week, next_weekday = next_day.isocalendar()
-            next_day_blocks = [
-                block_info for block_info in timetable
-                if block_info["weekday"] == next_weekday and block_info["date"] == next_day.strftime("%Y%m%d")
-            ]
-            if next_day_blocks:
-                first_block = min(next_day_blocks, key=lambda x: x["block"])
-                first_block["current"] = True
-                break
-
-    # Remove helper fields
-    for block in timetable:
-        block.pop("start", None)
-        block.pop("end", None)
+    # Ensure all days have entries
+    for day in range(1, 6):
+        if day not in timetable:
+            block_info = {
+                "subject": None,
+                "teacher": None,
+                "room": None,
+            }
+            timetable[day] = [block_info] * (4)
 
     return timetable
 
@@ -163,54 +170,19 @@ class TimetableData(SensorEntity):
         """Fetch new timetable data."""
         try:
             data = await async_get_davinci_data(self._hostname, self._username, self._password)
-            timetable = get_current_timetable(data, self._block_group)
-
-            # Reorganize data by weekdays
-            weekday_data = {}
-            for block in timetable:
-                weekday = block.get("weekday")
-                if weekday not in weekday_data:
-                    weekday_data[weekday] = []
-                weekday_data[weekday].append({
-                    "block": block.get("block"),
-                    "subject": block.get("subject"),
-                    "room": block.get("room"),
-                    "teacher": block.get("teacher"),
-                    "current": block.get("current"),
-                })
-
-            # Sort blocks within each day by block number
-            for day_blocks in weekday_data.values():
-                day_blocks.sort(key=lambda x: x["block"] if isinstance(x["block"], int) else 0)
-
-            # Find the maximum number of blocks across all days
-            max_blocks = max((len(blocks) for blocks in weekday_data.values()), default=0)
-
-            # Fill missing blocks for each day to match max_blocks
-            for weekday_num in range(1, 6):  # Monday=1 to Friday=5
-                if weekday_num not in weekday_data:
-                    weekday_data[weekday_num] = []
-
-                current_blocks = len(weekday_data[weekday_num])
-                missing_blocks = max_blocks - current_blocks
-
-                # Add empty blocks to fill the gap
-                for _ in range(missing_blocks):
-                    weekday_data[weekday_num].append({
-                        "block": None,
-                        "subject": "",
-                        "room": "",
-                        "teacher": "",
-                        "current": False,
-                    })
-
-            # Build final attributes
-            attributes = weekday_data.copy()
-            attributes["latest_update"] = dt_util.now().strftime("%H:%M:%S")
-            attributes[ATTR_ATTRIBUTION] = ATTRIBUTION
-
-            self._attr_native_value = "Updated"
-            self._attr_extra_state_attributes.update(attributes)
         except (aiohttp.ClientError, TimeoutError) as err:
             _LOGGER.debug("Failed to update timetable data: %s", err)
             self._attr_native_value = None
+            return
+
+        week_offset = int(self._entry.options.get("week_offset", 0))
+
+        timetable = get_current_timetable(data, self._block_group, week_offset, False)
+
+        # Build final attributes
+        attributes = timetable.copy()
+        attributes["latest_update"] = dt_util.now().strftime("%H:%M:%S")
+        attributes[ATTR_ATTRIBUTION] = ATTRIBUTION
+
+        self._attr_native_value = "Updated"
+        self._attr_extra_state_attributes.update(attributes)
